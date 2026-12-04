@@ -15,7 +15,12 @@ from custom_components.pacific_power.api import (
     PacificPowerAuthError,
     PacificPowerConnectionError,
 )
-from custom_components.pacific_power.const import CONF_COST_PER_KWH
+from custom_components.pacific_power.const import (
+    CONF_COST_ENTITY,
+    CONF_COST_PER_KWH,
+    CONF_SERVICE_LABEL,
+    CONF_STAT_KEY,
+)
 from custom_components.pacific_power.coordinator import (
     CONSECUTIVE_FAILURES_FOR_REPAIR,
     INITIAL_HISTORY_DAYS,
@@ -32,6 +37,7 @@ from .conftest import (
     mock_async_create_issue,
     mock_async_delete_issue,
     mock_get_last_statistics,
+    mock_state_changes_during_period,
     mock_statistics_during_period,
 )
 
@@ -90,7 +96,7 @@ class TestSlugify:
 
 class TestMakeStatId:
     def test_basic(self, mock_account):
-        result = _make_stat_id(mock_account)
+        result = _make_stat_id("12345_001")
         assert result == "pacific_power:12345_001_energy_consumption"
 
     def test_special_chars_in_idn(self):
@@ -100,7 +106,7 @@ class TestMakeStatId:
             agreement_sequence="01",
             address="test",
         )
-        result = _make_stat_id(acct)
+        result = _make_stat_id(f"{acct.customer_idn}_{acct.account_sequence}")
         assert result == "pacific_power:abc_123_x_y_energy_consumption"
 
 
@@ -574,7 +580,7 @@ class TestSumBefore:
 
 class TestCostStatistics:
     def test_make_stat_id_with_kind(self, mock_account):
-        assert _make_stat_id(mock_account, "energy_cost") == (
+        assert _make_stat_id("12345_001", "energy_cost") == (
             "pacific_power:12345_001_energy_cost"
         )
 
@@ -771,3 +777,185 @@ class TestReturnedStatistics:
             if c[0][1]["statistic_id"].endswith("_energy_consumption")
         ]
         assert [s["state"] for s in usage[0]] == [1.0]
+
+
+# ---- Several services on one account ----
+
+
+def _service(agreement, site_idn):
+    return AccountInfo("12345", "001", agreement, "123 Main St", site_idn=site_idn)
+
+
+class TestMatchAccount:
+    def test_matches_on_agreement(self, mock_hass, mock_entry):
+        mock_entry.data = {**mock_entry.data, "agreement_sequence": "02"}
+        coord = _make_coordinator(mock_hass, mock_entry)
+        coord._match_account([_service("01", 100), _service("02", 200)])
+        assert coord._account.site_idn == 200
+
+    def test_only_service_used_when_renumbered(self, mock_hass, mock_entry):
+        coord = _make_coordinator(mock_hass, mock_entry)
+        coord._match_account([_service("07", 700)])
+        assert coord._account.site_idn == 700
+        assert coord._account.agreement_sequence == "07"
+
+    def test_ambiguous_without_match_fails(self, mock_hass, mock_entry):
+        coord = _make_coordinator(mock_hass, mock_entry)
+        with pytest.raises(PacificPowerApiError):
+            coord._match_account([_service("07", 700), _service("08", 800)])
+
+    def test_account_missing_keeps_stored_details(self, mock_hass, mock_entry):
+        coord = _make_coordinator(mock_hass, mock_entry)
+        coord._match_account([AccountInfo("99999", "001", "01", "x", site_idn=5)])
+        assert coord._account.site_idn == 0
+
+
+class TestServiceStatistics:
+    @pytest.mark.asyncio
+    async def test_stat_key_and_name_from_entry(self, mock_hass, mock_entry):
+        mock_entry.data = {
+            **mock_entry.data,
+            CONF_STAT_KEY: "12345_001_02",
+            CONF_SERVICE_LABEL: "service 02",
+        }
+        mock_entry.options = {CONF_COST_PER_KWH: 0.1}
+        mock_statistics_during_period.return_value = {}
+        mock_statistics_during_period.side_effect = None
+        mock_async_add_external_statistics.reset_mock()
+
+        coord = _make_coordinator(mock_hass, mock_entry)
+        await coord._insert_statistics([(datetime(2025, 8, 1, tzinfo=UTC), 10.0)])
+
+        calls = mock_async_add_external_statistics.call_args_list
+        usage_meta, cost_meta = calls[0][0][1], calls[1][0][1]
+        assert usage_meta["statistic_id"] == (
+            "pacific_power:12345_001_02_energy_consumption"
+        )
+        assert usage_meta["name"] == "Pacific Power 123 Main St service 02"
+        assert cost_meta["statistic_id"] == "pacific_power:12345_001_02_energy_cost"
+        assert cost_meta["name"] == "Pacific Power 123 Main St service 02 Cost"
+
+
+# ---- Price from an entity ----
+
+
+class _State:
+    def __init__(self, state, last_changed):
+        self.state = state
+        self.last_changed = last_changed
+
+
+T0 = datetime(2025, 8, 1, 0, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+
+
+class TestEntityPrice:
+    def _setup(self, mock_hass, mock_entry, history, stored=None, current=None,
+               rate=0.0):
+        mock_entry.options = {
+            CONF_COST_PER_KWH: rate,
+            CONF_COST_ENTITY: "input_number.price",
+        }
+        mock_state_changes_during_period.reset_mock()
+        mock_state_changes_during_period.return_value = {
+            "input_number.price": history
+        }
+
+        cost_rows = [
+            {"start": (T0 + i * HOUR).timestamp(), "state": v}
+            for i, v in (stored or {}).items()
+        ]
+
+        def _stats(hass, start, end, ids, period, units, types):
+            stat_id = next(iter(ids))
+            if stat_id.endswith("energy_cost") and types == {"state"}:
+                return {stat_id: cost_rows}
+            return {}
+
+        mock_statistics_during_period.side_effect = _stats
+        mock_hass.states.get.return_value = (
+            None if current is None else _State(current, T0)
+        )
+        mock_async_add_external_statistics.reset_mock()
+        return _make_coordinator(mock_hass, mock_entry)
+
+    def teardown_method(self):
+        mock_statistics_during_period.side_effect = None
+        mock_statistics_during_period.return_value = {}
+
+    def _costs(self):
+        calls = mock_async_add_external_statistics.call_args_list
+        cost = [c for c in calls if c[0][1]["statistic_id"].endswith("energy_cost")]
+        if not cost:
+            return None
+        return [(s["start"], round(s["state"], 6)) for s in cost[0][0][2]]
+
+    @pytest.mark.asyncio
+    async def test_each_hour_priced_at_its_own_time(self, mock_hass, mock_entry):
+        # 0.10 from before the window, 0.30 from 01:00:02 (a timer that
+        # fires a moment after the hour).
+        history = [
+            _State("0.10", T0 - timedelta(days=2)),
+            _State("0.30", T0 + HOUR + timedelta(seconds=2)),
+        ]
+        coord = self._setup(mock_hass, mock_entry, history, current="0.99")
+        await coord._insert_statistics([(T0, 10.0), (T0 + HOUR, 10.0)])
+
+        assert self._costs() == [(T0, 1.0), (T0 + HOUR, 3.0)]
+        args = mock_state_changes_during_period.call_args
+        assert args.args[1] == T0
+        assert args.args[2] > T0 + HOUR
+        assert args.args[3] == "input_number.price"
+        assert args.kwargs["include_start_time_state"] is True
+
+    @pytest.mark.asyncio
+    async def test_unavailable_is_not_carried_over(self, mock_hass, mock_entry):
+        history = [
+            _State("0.10", T0 - HOUR),
+            _State("unavailable", T0 + timedelta(minutes=30)),
+        ]
+        coord = self._setup(mock_hass, mock_entry, history, rate=0.2)
+        await coord._insert_statistics([(T0, 10.0), (T0 + HOUR, 10.0)])
+
+        # Second hour has no recorded price: falls back to the fixed rate.
+        assert self._costs() == [(T0, 1.0), (T0 + HOUR, 2.0)]
+
+    @pytest.mark.asyncio
+    async def test_stored_cost_kept_when_history_purged(self, mock_hass, mock_entry):
+        coord = self._setup(
+            mock_hass, mock_entry, [], stored={0: 1.23}, rate=0.2, current="0.5"
+        )
+        await coord._insert_statistics([(T0, 10.0), (T0 + HOUR, 10.0)])
+
+        assert self._costs() == [(T0, 1.23), (T0 + HOUR, 2.0)]
+
+    @pytest.mark.asyncio
+    async def test_current_value_when_nothing_else(self, mock_hass, mock_entry):
+        coord = self._setup(mock_hass, mock_entry, [], current="0.5")
+        await coord._insert_statistics([(T0, 10.0)])
+
+        assert self._costs() == [(T0, 5.0)]
+
+    @pytest.mark.asyncio
+    async def test_no_price_at_all_writes_no_cost(self, mock_hass, mock_entry):
+        coord = self._setup(mock_hass, mock_entry, [], current="unknown")
+        await coord._insert_statistics([(T0, 10.0)])
+
+        assert self._costs() is None
+        assert mock_async_add_external_statistics.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_bad_numbers_rejected(self, mock_hass, mock_entry):
+        history = [_State("nan", T0 - HOUR), _State("-1", T0 + HOUR - HOUR / 2)]
+        coord = self._setup(mock_hass, mock_entry, history, rate=0.2)
+        await coord._insert_statistics([(T0, 10.0), (T0 + HOUR, 10.0)])
+
+        assert self._costs() == [(T0, 2.0), (T0 + HOUR, 2.0)]
+
+    @pytest.mark.asyncio
+    async def test_zero_price_is_a_price(self, mock_hass, mock_entry):
+        history = [_State("0", T0 - HOUR)]
+        coord = self._setup(mock_hass, mock_entry, history, rate=0.2)
+        await coord._insert_statistics([(T0, 10.0)])
+
+        assert self._costs() == [(T0, 0.0)]

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.history import state_changes_during_period
 from homeassistant.components.recorder.models import (
     StatisticData,
     StatisticMeanType,
@@ -45,9 +48,12 @@ from .api import (
 from .const import (
     CONF_ACCOUNT_SEQUENCE,
     CONF_AGREEMENT_SEQUENCE,
+    CONF_COST_ENTITY,
     CONF_COST_PER_KWH,
     CONF_CUSTOMER_IDN,
     CONF_SERVICE_ADDRESS,
+    CONF_SERVICE_LABEL,
+    CONF_STAT_KEY,
     CONF_TIMEZONE,
     CONF_UTILITY,
     DOMAIN,
@@ -62,6 +68,9 @@ OVERLAP_DAYS_DAILY = 30
 OVERLAP_DAYS_HOURLY = 3
 INITIAL_HISTORY_DAYS = 30
 CONSECUTIVE_FAILURES_FOR_REPAIR = 3
+# A price change scheduled for the top of the hour lands a moment after it,
+# so look up the price this long after each reading starts.
+PRICE_GRACE = timedelta(minutes=1)
 
 _STAT_ID_RE = re.compile(r"[^a-z0-9_]")
 
@@ -81,9 +90,27 @@ def _slugify(value: str) -> str:
     return _STAT_ID_RE.sub("_", value.lower()).strip("_")
 
 
-def _make_stat_id(account: AccountInfo, kind: str = "energy_consumption") -> str:
-    slug = _slugify(f"{account.customer_idn}_{account.account_sequence}")
-    return f"{DOMAIN}:{slug}_{kind}"
+def _make_stat_id(stat_key: str, kind: str = "energy_consumption") -> str:
+    return f"{DOMAIN}:{_slugify(stat_key)}_{kind}"
+
+
+def entry_stat_key(entry: ConfigEntry) -> str:
+    """Return the key for an entry's statistic IDs, sensors and device."""
+    return entry.data.get(
+        CONF_STAT_KEY,
+        f"{entry.data[CONF_CUSTOMER_IDN]}_{entry.data[CONF_ACCOUNT_SEQUENCE]}",
+    )
+
+
+def _price(value: Any) -> float | None:
+    """Parse a state as a price, or None if it isn't a usable number."""
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price < 0:
+        return None
+    return price
 
 
 class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
@@ -102,6 +129,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             agreement_sequence=entry.data[CONF_AGREEMENT_SEQUENCE],
             address=entry.data[CONF_SERVICE_ADDRESS],
         )
+        self._stat_key = entry_stat_key(entry)
 
     async def _async_update_data(self) -> PacificPowerData:
         api = PacificPowerApi(
@@ -116,14 +144,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             user = await api.async_get_user_info()
             accounts = await api.async_get_accounts(user.get("webUserId", ""))
 
-            for acct in accounts:
-                if (
-                    acct.customer_idn == self._account.customer_idn
-                    and acct.account_sequence == self._account.account_sequence
-                ):
-                    self._account.site_idn = acct.site_idn
-                    self._account.service_sequence = acct.service_sequence
-                    break
+            self._match_account(accounts)
 
             is_ami = await api.async_is_ami_meter(self._account)
             _LOGGER.debug("AMI meter: %s", is_ami)
@@ -174,6 +195,48 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             last_data_received=self._last_data_received,
             last_updated=now,
         )
+
+    def _match_account(self, accounts: list[AccountInfo]) -> None:
+        """Find this entry's service among the discovered ones.
+
+        Match on the agreement too, since one account can have several
+        services. If the agreement is gone but the account has exactly one
+        service left, use that one (the utility may have renumbered it).
+        With several left and none matching, guessing could mix one
+        service's usage into another's history, so fail instead.
+        """
+        same_account = [
+            a
+            for a in accounts
+            if a.customer_idn == self._account.customer_idn
+            and a.account_sequence == self._account.account_sequence
+        ]
+        match = next(
+            (
+                a
+                for a in same_account
+                if a.agreement_sequence == self._account.agreement_sequence
+            ),
+            None,
+        )
+        if match is None and len(same_account) == 1:
+            match = same_account[0]
+            _LOGGER.warning(
+                "Service %s not found; using the account's only service, %s",
+                self._account.agreement_sequence,
+                match.agreement_sequence,
+            )
+            self._account.agreement_sequence = match.agreement_sequence
+        if match is None:
+            if not same_account:
+                # Keep the old behavior: try with the stored details.
+                return
+            raise PacificPowerApiError(
+                f"Service {self._account.agreement_sequence} is no longer "
+                "listed on this account"
+            )
+        self._account.site_idn = match.site_idn
+        self._account.service_sequence = match.service_sequence
 
     async def _fetch_hourly(self, api: PacificPowerApi) -> datetime | None:
         """Fetch hour-by-hour data for AMI meters."""
@@ -278,7 +341,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         self, overlap_days: int, kind: str = "energy_consumption"
     ) -> datetime:
         """Return the datetime to start fetching from."""
-        stat_id = _make_stat_id(self._account, kind)
+        stat_id = _make_stat_id(self._stat_key, kind)
         last_stats = await get_instance(self.hass).async_add_executor_job(
             get_last_statistics, self.hass, 1, stat_id, False, {"start"}
         )
@@ -297,18 +360,117 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
 
         readings.sort(key=lambda r: r[0])
 
-        stat_id = _make_stat_id(self._account)
+        stat_id = _make_stat_id(self._stat_key)
         await self._insert_series(self._make_metadata(stat_id), readings)
 
-        rate = float(self._entry.options.get(CONF_COST_PER_KWH, 0) or 0)
-        if rate > 0:
-            cost_id = _make_stat_id(self._account, "energy_cost")
-            await self._insert_series(
-                self._make_cost_metadata(cost_id),
-                [(start_dt, kwh * rate) for start_dt, kwh in readings],
-            )
-
+        await self._insert_cost(readings)
         return readings[-1][0]
+
+    async def _insert_cost(self, readings: list[tuple[datetime, float]]) -> None:
+        """Insert cost statistics for sorted (start, kWh) readings."""
+        rate = _price(self._entry.options.get(CONF_COST_PER_KWH)) or 0.0
+        entity_id = self._entry.options.get(CONF_COST_ENTITY)
+        if not entity_id and rate <= 0:
+            return
+
+        cost_id = _make_stat_id(self._stat_key, "energy_cost")
+        if not entity_id:
+            costs = [(start_dt, kwh * rate) for start_dt, kwh in readings]
+        else:
+            costs = await self._entity_costs(readings, entity_id, cost_id, rate)
+        if costs:
+            await self._insert_series(self._make_cost_metadata(cost_id), costs)
+
+    async def _entity_costs(
+        self,
+        readings: list[tuple[datetime, float]],
+        entity_id: str,
+        cost_id: str,
+        rate: float,
+    ) -> list[tuple[datetime, float]]:
+        """Cost each reading at the entity's price at that time.
+
+        In order: the entity's recorded price when the reading started, the
+        cost already stored for that hour (so re-read days aren't re-priced
+        once their history is purged), the fixed rate, then the entity's
+        current price. A reading with none of these gets no cost.
+        """
+        price_at = await self._price_history(readings, entity_id)
+        stored = await self._stored_values(cost_id, readings)
+        state = self.hass.states.get(entity_id)
+        current = _price(state.state) if state is not None else None
+
+        costs: list[tuple[datetime, float]] = []
+        for start_dt, kwh in readings:
+            price = price_at(start_dt + PRICE_GRACE)
+            if price is not None:
+                costs.append((start_dt, kwh * price))
+                continue
+            existing = stored.get(round(start_dt.timestamp()))
+            if existing is not None:
+                costs.append((start_dt, existing))
+            elif rate > 0:
+                costs.append((start_dt, kwh * rate))
+            elif current is not None:
+                costs.append((start_dt, kwh * current))
+        return costs
+
+    async def _price_history(
+        self, readings: list[tuple[datetime, float]], entity_id: str
+    ) -> Callable[[datetime], float | None]:
+        """Return a lookup of the entity's recorded price at a given time.
+
+        A state that isn't a number (unavailable, unknown) means no price
+        until the next numeric state; the last good price isn't carried
+        across it.
+        """
+        start = readings[0][0].astimezone(UTC)
+        end = readings[-1][0].astimezone(UTC) + PRICE_GRACE + timedelta(seconds=1)
+
+        def _query() -> list[Any]:
+            return state_changes_during_period(
+                self.hass,
+                start,
+                end,
+                entity_id,
+                no_attributes=True,
+                include_start_time_state=True,
+            ).get(entity_id, [])
+
+        states = await get_instance(self.hass).async_add_executor_job(_query)
+        changes = sorted(
+            ((s.last_changed, _price(s.state)) for s in states),
+            key=lambda c: c[0],
+        )
+
+        def lookup(when: datetime) -> float | None:
+            price: float | None = None
+            for changed, value in changes:
+                if changed > when:
+                    break
+                price = value
+            return price
+
+        return lookup
+
+    async def _stored_values(
+        self, stat_id: str, readings: list[tuple[datetime, float]]
+    ) -> dict[int, float]:
+        """Return the stored state per start timestamp over the readings."""
+        start = readings[0][0]
+        end = readings[-1][0] + timedelta(hours=1)
+
+        def _lookup() -> dict[int, float]:
+            rows = statistics_during_period(
+                self.hass, start, end, {stat_id}, "hour", None, {"state"}
+            ).get(stat_id, [])
+            return {
+                round(row["start"]): row["state"]
+                for row in rows
+                if row.get("state") is not None
+            }
+
+        return await get_instance(self.hass).async_add_executor_job(_lookup)
 
     async def _insert_returned(self, daily: list[DailyUsage]) -> None:
         """Insert grid-export statistics from daily readings.
@@ -322,7 +484,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         )
         if not readings:
             return
-        stat_id = _make_stat_id(self._account, "energy_returned")
+        stat_id = _make_stat_id(self._stat_key, "energy_returned")
         if not any(kwh > 0 for _, kwh in readings):
             last_stats = await get_instance(self.hass).async_add_executor_job(
                 get_last_statistics, self.hass, 1, stat_id, False, {"start"}
@@ -405,13 +567,19 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             },
         )
 
+    def _place(self) -> str:
+        """The address, plus the service when the account has several."""
+        address = self._account.address
+        service = self._entry.data.get(CONF_SERVICE_LABEL)
+        return f"{address} {service}" if service else address
+
     def _make_metadata(self, stat_id: str, name_suffix: str = "") -> StatisticMetaData:
         utility = self._entry.data.get(CONF_UTILITY, UTILITY_PACIFIC_POWER)
         utility_name = UTILITY_DOMAINS[utility]["name"]
         return StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
-            name=f"{utility_name} {self._account.address}{name_suffix}",
+            name=f"{utility_name} {self._place()}{name_suffix}",
             source=DOMAIN,
             statistic_id=stat_id,
             unit_class="energy",
@@ -424,7 +592,7 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
         return StatisticMetaData(
             mean_type=StatisticMeanType.NONE,
             has_sum=True,
-            name=f"{utility_name} {self._account.address} Cost",
+            name=f"{utility_name} {self._place()} Cost",
             source=DOMAIN,
             statistic_id=stat_id,
             unit_class=None,

@@ -150,6 +150,7 @@ def _fake_redact(data, to_redact):
 mock_async_add_external_statistics = MagicMock()
 mock_get_last_statistics = MagicMock(return_value={})
 mock_statistics_during_period = MagicMock(return_value={})
+mock_state_changes_during_period = MagicMock(return_value={})
 mock_async_create_issue = MagicMock()
 mock_async_delete_issue = MagicMock()
 
@@ -183,6 +184,8 @@ _mod("homeassistant.components.recorder.statistics",
      async_add_external_statistics=mock_async_add_external_statistics,
      get_last_statistics=mock_get_last_statistics,
      statistics_during_period=mock_statistics_during_period)
+_mod("homeassistant.components.recorder.history",
+     state_changes_during_period=mock_state_changes_during_period)
 _mod("homeassistant.components.sensor",
      SensorDeviceClass=_SensorDeviceClass, SensorEntity=_SensorEntity,
      SensorEntityDescription=_SensorEntityDescription)
@@ -194,6 +197,23 @@ _mod("homeassistant.helpers")
 _mod("homeassistant.helpers.device_registry",
      DeviceEntryType=_DeviceEntryType, DeviceInfo=dict,
      DeviceEntry=MagicMock)
+class _EntitySelectorConfig(dict):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+
+
+class _EntitySelector:
+    def __init__(self, config=None):
+        self.config = config
+
+    def __call__(self, value):
+        if not isinstance(value, str) or "." not in value:
+            raise ValueError("not an entity ID")
+        return value
+
+
+_mod("homeassistant.helpers.selector",
+     EntitySelector=_EntitySelector, EntitySelectorConfig=_EntitySelectorConfig)
 _mod("homeassistant.helpers.entity_platform",
      AddEntitiesCallback=MagicMock)
 _mod("homeassistant.helpers.issue_registry",

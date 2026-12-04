@@ -21,7 +21,10 @@ from custom_components.pacific_power.const import (
     CONF_AGREEMENT_SEQUENCE,
     CONF_COST_PER_KWH,
     CONF_CUSTOMER_IDN,
+    CONF_COST_ENTITY,
     CONF_SERVICE_ADDRESS,
+    CONF_SERVICE_LABEL,
+    CONF_STAT_KEY,
     CONF_TIMEZONE,
     CONF_UTILITY,
     DOMAIN,
@@ -44,6 +47,7 @@ def _make_flow(hass: MagicMock) -> PacificPowerConfigFlow:
 
     flow.async_set_unique_id = AsyncMock()
     flow._abort_if_unique_id_configured = MagicMock()
+    flow._async_current_entries = MagicMock(return_value=[])
     flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
     flow.async_show_form = MagicMock(return_value={"type": "form"})
     flow.async_abort = MagicMock(return_value={"type": "abort"})
@@ -97,6 +101,7 @@ class TestAsyncStepUser:
 
         flow.async_set_unique_id.assert_awaited_once_with(
             f"{mock_account.customer_idn}_{mock_account.account_sequence}"
+            f"_{mock_account.agreement_sequence}"
         )
         flow._abort_if_unique_id_configured.assert_called_once()
         flow.async_create_entry.assert_called_once()
@@ -109,6 +114,8 @@ class TestAsyncStepUser:
         assert entry_data[CONF_AGREEMENT_SEQUENCE] == mock_account.agreement_sequence
         assert entry_data[CONF_SERVICE_ADDRESS] == mock_account.address
         assert entry_data[CONF_TIMEZONE] == MOCK_TIMEZONE
+        assert entry_data[CONF_STAT_KEY] == "12345_001"
+        assert entry_data[CONF_SERVICE_LABEL] == ""
 
     @pytest.mark.asyncio
     async def test_multiple_accounts_shows_select(
@@ -225,8 +232,7 @@ class TestAsyncStepSelectAccount:
         flow._password = MOCK_PASSWORD
         flow._accounts = [mock_account]
 
-        label = f"{mock_account.address} ({mock_account.customer_idn}-{mock_account.account_sequence})"
-        await flow.async_step_select_account({"account": label})
+        await flow.async_step_select_account({"account": "0"})
 
         flow.async_create_entry.assert_called_once()
         entry_data = flow.async_create_entry.call_args.kwargs["data"]
@@ -275,7 +281,10 @@ class TestCreateEntry:
         flow._password = MOCK_PASSWORD
         await flow._create_entry(mock_account)
 
-        expected = f"{mock_account.customer_idn}_{mock_account.account_sequence}"
+        expected = (
+            f"{mock_account.customer_idn}_{mock_account.account_sequence}"
+            f"_{mock_account.agreement_sequence}"
+        )
         flow.async_set_unique_id.assert_awaited_once_with(expected)
         flow._abort_if_unique_id_configured.assert_called_once()
 
@@ -644,3 +653,125 @@ class TestOptionsFlow:
 
         assert result == {"type": "create_entry"}
         flow.async_create_entry.assert_called_once_with(data={CONF_COST_PER_KWH: 0.15})
+
+
+# ---------------------------------------------------------------------------
+# Several services (metered agreements) on one account
+# ---------------------------------------------------------------------------
+
+
+def _two_services() -> list[AccountInfo]:
+    return [
+        AccountInfo("12345", "001", "1", "123 Main St", site_idn=100),
+        AccountInfo("12345", "001", "2", "123 Main St", site_idn=200),
+    ]
+
+
+def _existing_entry(data: dict) -> MagicMock:
+    entry = MagicMock()
+    entry.data = data
+    return entry
+
+
+class TestMultipleServices:
+    @pytest.mark.asyncio
+    async def test_labels_name_each_service(self, mock_hass: MagicMock) -> None:
+        flow = _make_flow(mock_hass)
+        flow._accounts = _two_services()
+        await flow.async_step_select_account(user_input=None)
+
+        schema = flow.async_show_form.call_args.kwargs["data_schema"]
+        choices = schema.schema["account"].container
+        assert choices == {
+            "0": "123 Main St (12345-001), service 1",
+            "1": "123 Main St (12345-001), service 2",
+        }
+
+    @pytest.mark.asyncio
+    async def test_single_service_label_unchanged(
+        self, mock_hass: MagicMock, mock_accounts: list[AccountInfo]
+    ) -> None:
+        flow = _make_flow(mock_hass)
+        flow._accounts = mock_accounts
+        await flow.async_step_select_account(user_input=None)
+
+        schema = flow.async_show_form.call_args.kwargs["data_schema"]
+        assert schema.schema["account"].container["0"] == "123 Main St (12345-001)"
+
+    @pytest.mark.asyncio
+    async def test_second_service_gets_its_own_ids(self, mock_hass: MagicMock) -> None:
+        flow = _make_flow(mock_hass)
+        flow._accounts = _two_services()
+        await flow.async_step_select_account({"account": "1"})
+
+        flow.async_set_unique_id.assert_awaited_once_with("12345_001_2")
+        kwargs = flow.async_create_entry.call_args.kwargs
+        assert kwargs["title"] == "Pacific Power (123 Main St, service 2)"
+        assert kwargs["data"][CONF_AGREEMENT_SEQUENCE] == "2"
+        assert kwargs["data"][CONF_STAT_KEY] == "12345_001_2"
+        assert kwargs["data"][CONF_SERVICE_LABEL] == "service 2"
+
+    @pytest.mark.asyncio
+    async def test_first_service_keeps_plain_stat_key(
+        self, mock_hass: MagicMock
+    ) -> None:
+        """Re-adding the first service keeps the history older versions wrote."""
+        flow = _make_flow(mock_hass)
+        flow._accounts = _two_services()
+        await flow.async_step_select_account({"account": "0"})
+
+        flow.async_set_unique_id.assert_awaited_once_with("12345_001_1")
+        data = flow.async_create_entry.call_args.kwargs["data"]
+        assert data[CONF_STAT_KEY] == "12345_001"
+
+    @pytest.mark.asyncio
+    async def test_plain_key_taken_by_existing_entry(
+        self, mock_hass: MagicMock
+    ) -> None:
+        """If another entry holds the plain key, never share its statistics."""
+        flow = _make_flow(mock_hass)
+        flow._accounts = _two_services()
+        flow._async_current_entries.return_value = [
+            _existing_entry({CONF_CUSTOMER_IDN: "12345", CONF_ACCOUNT_SEQUENCE: "001"})
+        ]
+        await flow.async_step_select_account({"account": "0"})
+
+        data = flow.async_create_entry.call_args.kwargs["data"]
+        assert data[CONF_STAT_KEY] == "12345_001_1"
+
+
+class TestOptionsPriceEntity:
+    def _flow(self, mock_entry: MagicMock) -> PacificPowerOptionsFlow:
+        flow = PacificPowerOptionsFlow()
+        flow.config_entry = mock_entry
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+        return flow
+
+    @pytest.mark.asyncio
+    async def test_entity_field_has_no_default(self, mock_entry: MagicMock) -> None:
+        mock_entry.options = {CONF_COST_ENTITY: "input_number.price"}
+        flow = self._flow(mock_entry)
+        await flow.async_step_init()
+
+        schema = flow.async_show_form.call_args.kwargs["data_schema"]
+        key = next(k for k in schema.schema if k == CONF_COST_ENTITY)
+        assert key.default is vol.UNDEFINED
+        assert key.description == {"suggested_value": "input_number.price"}
+
+    @pytest.mark.asyncio
+    async def test_cleared_entity_is_dropped(self, mock_entry: MagicMock) -> None:
+        flow = self._flow(mock_entry)
+        await flow.async_step_init({CONF_COST_PER_KWH: 0.1, CONF_COST_ENTITY: ""})
+
+        flow.async_create_entry.assert_called_once_with(data={CONF_COST_PER_KWH: 0.1})
+
+    @pytest.mark.asyncio
+    async def test_entity_saved(self, mock_entry: MagicMock) -> None:
+        flow = self._flow(mock_entry)
+        await flow.async_step_init(
+            {CONF_COST_PER_KWH: 0.0, CONF_COST_ENTITY: "sensor.price"}
+        )
+
+        data = flow.async_create_entry.call_args.kwargs["data"]
+        assert data[CONF_COST_ENTITY] == "sensor.price"

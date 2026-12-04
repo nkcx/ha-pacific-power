@@ -62,7 +62,7 @@ class TestPacificPowerSensor:
             description=desc,
             account_key="12345_001",
             account_data=data,
-            utility_name=utility_name,
+            device_name=f"{utility_name} 123 Main St",
         )
 
     def test_unique_id(self):
@@ -124,7 +124,11 @@ class TestAsyncSetupEntry:
 
         entry = MagicMock()
         entry.runtime_data = coordinator
-        entry.data = {"utility": "pacific_power"}
+        entry.data = {
+            "utility": "pacific_power",
+            "customer_idn": "12345",
+            "account_sequence": "001",
+        }
 
         add_entities = MagicMock()
         await async_setup_entry(MagicMock(), entry, add_entities)
@@ -153,7 +157,11 @@ class TestAsyncSetupEntry:
 
         entry = MagicMock()
         entry.runtime_data = coordinator
-        entry.data = {"utility": "rocky_mountain_power"}
+        entry.data = {
+            "utility": "rocky_mountain_power",
+            "customer_idn": "12345",
+            "account_sequence": "001",
+        }
 
         add_entities = MagicMock()
         await async_setup_entry(MagicMock(), entry, add_entities)

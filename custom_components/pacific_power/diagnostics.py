@@ -8,7 +8,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_CUSTOMER_IDN, CONF_SERVICE_ADDRESS
+from .const import CONF_CUSTOMER_IDN, CONF_SERVICE_ADDRESS, CONF_STAT_KEY
 from .coordinator import PacificPowerConfigEntry
 
 TO_REDACT = {
@@ -16,7 +16,9 @@ TO_REDACT = {
     CONF_USERNAME,
     CONF_CUSTOMER_IDN,
     CONF_SERVICE_ADDRESS,
+    CONF_STAT_KEY,
     "title",
+    "unique_id",
 }
 
 

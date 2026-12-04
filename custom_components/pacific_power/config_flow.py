@@ -14,6 +14,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
+from homeassistant.helpers.selector import EntitySelector, EntitySelectorConfig
 
 from .api import (
     AccountInfo,
@@ -24,15 +25,19 @@ from .api import (
 from .const import (
     CONF_ACCOUNT_SEQUENCE,
     CONF_AGREEMENT_SEQUENCE,
+    CONF_COST_ENTITY,
     CONF_COST_PER_KWH,
     CONF_CUSTOMER_IDN,
     CONF_SERVICE_ADDRESS,
+    CONF_SERVICE_LABEL,
+    CONF_STAT_KEY,
     CONF_TIMEZONE,
     CONF_UTILITY,
     DOMAIN,
     UTILITY_DOMAINS,
     UTILITY_PACIFIC_POWER,
     UTILITY_ROCKY_MOUNTAIN,
+    entry_unique_id,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -51,14 +56,29 @@ CREDENTIALS_SCHEMA = vol.Schema(
 )
 
 
-def _account_label(account: AccountInfo) -> str:
-    return f"{account.address} ({account.customer_idn}-{account.account_sequence})"
+def _base_key(account: AccountInfo) -> str:
+    return f"{account.customer_idn}_{account.account_sequence}"
+
+
+def _service_label(account: AccountInfo, accounts: list[AccountInfo]) -> str:
+    """Name the service when its account has more than one, else empty."""
+    siblings = [a for a in accounts if _base_key(a) == _base_key(account)]
+    if len(siblings) < 2:
+        return ""
+    return f"service {account.agreement_sequence}"
+
+
+def _account_label(account: AccountInfo, accounts: list[AccountInfo]) -> str:
+    label = f"{account.address} ({account.customer_idn}-{account.account_sequence})"
+    service = _service_label(account, accounts)
+    return f"{label}, {service}" if service else label
 
 
 class PacificPowerConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Pacific Power."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     @staticmethod
     @callback
@@ -118,24 +138,55 @@ class PacificPowerConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Let the user pick which account to add."""
         if user_input is not None:
-            selected = user_input["account"]
-            for account in self._accounts:
-                if _account_label(account) == selected:
-                    return await self._create_entry(account)
+            index = int(user_input["account"])
+            if 0 <= index < len(self._accounts):
+                return await self._create_entry(self._accounts[index])
 
-        labels = [_account_label(a) for a in self._accounts]
+        labels = {
+            str(i): _account_label(a, self._accounts)
+            for i, a in enumerate(self._accounts)
+        }
         return self.async_show_form(
             step_id="select_account",
             data_schema=vol.Schema({vol.Required("account"): vol.In(labels)}),
         )
 
+    def _stat_key(self, account: AccountInfo) -> str:
+        """Pick the key for this service's statistic IDs.
+
+        The account's first listed service keeps the plain account key, as
+        every entry made before multiple services were supported did, so
+        re-adding one keeps its history. Other services, or a first service
+        whose plain key another entry already holds, get the agreement
+        appended.
+        """
+        base = _base_key(account)
+        first = next((a for a in self._accounts if _base_key(a) == base), account)
+        claimed = {
+            e.data.get(
+                CONF_STAT_KEY,
+                f"{e.data.get(CONF_CUSTOMER_IDN)}_{e.data.get(CONF_ACCOUNT_SEQUENCE)}",
+            )
+            for e in self._async_current_entries()
+        }
+        if first is account and base not in claimed:
+            return base
+        return f"{base}_{account.agreement_sequence}"
+
     async def _create_entry(self, account: AccountInfo) -> ConfigFlowResult:
-        unique_id = f"{account.customer_idn}_{account.account_sequence}"
-        await self.async_set_unique_id(unique_id)
+        await self.async_set_unique_id(
+            entry_unique_id(
+                account.customer_idn,
+                account.account_sequence,
+                account.agreement_sequence,
+            )
+        )
         self._abort_if_unique_id_configured()
         utility_name = UTILITY_DOMAINS[self._utility]["name"]
+        service = _service_label(account, self._accounts)
+        place = f"{account.address}, {service}" if service else account.address
         return self.async_create_entry(
-            title=f"{utility_name} ({account.address})",
+            title=f"{utility_name} ({place})",
             data={
                 CONF_UTILITY: self._utility,
                 CONF_USERNAME: self._username,
@@ -144,6 +195,8 @@ class PacificPowerConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_ACCOUNT_SEQUENCE: account.account_sequence,
                 CONF_AGREEMENT_SEQUENCE: account.agreement_sequence,
                 CONF_SERVICE_ADDRESS: account.address,
+                CONF_SERVICE_LABEL: service,
+                CONF_STAT_KEY: self._stat_key(account),
                 CONF_TIMEZONE: self.hass.config.time_zone,
             },
         )
@@ -281,7 +334,10 @@ class PacificPowerOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Manage the cost tracking options."""
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            data = dict(user_input)
+            if not data.get(CONF_COST_ENTITY):
+                data.pop(CONF_COST_ENTITY, None)
+            return self.async_create_entry(data=data)
 
         return self.async_show_form(
             step_id="init",
@@ -291,6 +347,19 @@ class PacificPowerOptionsFlow(OptionsFlow):
                         CONF_COST_PER_KWH,
                         default=self.config_entry.options.get(CONF_COST_PER_KWH, 0.0),
                     ): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                    # No default, so the user can clear it.
+                    vol.Optional(
+                        CONF_COST_ENTITY,
+                        description={
+                            "suggested_value": self.config_entry.options.get(
+                                CONF_COST_ENTITY
+                            )
+                        },
+                    ): EntitySelector(
+                        EntitySelectorConfig(
+                            domain=["sensor", "input_number", "number"]
+                        )
+                    ),
                 }
             ),
         )

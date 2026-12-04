@@ -111,3 +111,13 @@ class TestDiagnostics:
         entry = self._make_entry(with_data=False)
         result = await async_get_config_entry_diagnostics(MagicMock(), entry)
         assert result["coordinator_data"] == {}
+
+    @pytest.mark.asyncio
+    async def test_redacts_stat_key(self):
+        entry = self._make_entry()
+        entry.as_dict.return_value["data"] = {
+            **entry.as_dict.return_value["data"],
+            "stat_key": "12345_001",
+        }
+        result = await async_get_config_entry_diagnostics(MagicMock(), entry)
+        assert result["config_entry"]["data"]["stat_key"] == "**REDACTED**"

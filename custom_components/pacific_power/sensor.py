@@ -17,11 +17,18 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_UTILITY, DOMAIN, UTILITY_DOMAINS, UTILITY_PACIFIC_POWER
+from .const import (
+    CONF_SERVICE_LABEL,
+    CONF_UTILITY,
+    DOMAIN,
+    UTILITY_DOMAINS,
+    UTILITY_PACIFIC_POWER,
+)
 from .coordinator import (
     PacificPowerConfigEntry,
     PacificPowerCoordinator,
     PacificPowerData,
+    entry_stat_key,
 )
 
 PARALLEL_UPDATES = 0
@@ -60,7 +67,9 @@ async def async_setup_entry(
     """Set up Pacific Power sensors."""
     coordinator = entry.runtime_data
     data = coordinator.data
-    account_key = f"{data.account.customer_idn}_{data.account.account_sequence}"
+    account_key = entry_stat_key(entry)
+    service = entry.data.get(CONF_SERVICE_LABEL)
+    place = f"{data.account.address} {service}" if service else data.account.address
     utility = entry.data.get(CONF_UTILITY, UTILITY_PACIFIC_POWER)
     utility_name = UTILITY_DOMAINS[utility]["name"]
 
@@ -72,7 +81,7 @@ async def async_setup_entry(
                 description=description,
                 account_key=account_key,
                 account_data=data,
-                utility_name=utility_name,
+                device_name=f"{utility_name} {place}",
             )
         )
 
@@ -91,7 +100,7 @@ class PacificPowerSensor(CoordinatorEntity[PacificPowerCoordinator], SensorEntit
         description: PacificPowerSensorDescription,
         account_key: str,
         account_data: PacificPowerData,
-        utility_name: str,
+        device_name: str,
     ) -> None:
         super().__init__(coordinator)
         self.entity_description = description
@@ -99,7 +108,7 @@ class PacificPowerSensor(CoordinatorEntity[PacificPowerCoordinator], SensorEntit
         self._attr_unique_id = f"{account_key}_{description.key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, account_key)},
-            name=f"{utility_name} {account_data.account.address}",
+            name=device_name,
             manufacturer="PacifiCorp",
             model="Energy Usage",
             entry_type=DeviceEntryType.SERVICE,

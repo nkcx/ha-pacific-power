@@ -50,6 +50,8 @@ Copy `custom_components/pacific_power` to your HA `custom_components` folder and
 3. Enter your username and password
 4. Your account is auto-discovered — select it if you have multiple
 
+If one account has more than one service (for example a house and a shop on the same bill), each service is listed separately, with its number from the utility ("service 1", "service 2"). Add the integration once for each service you want to track. Each gets its own statistics and sensors.
+
 ### Setup Parameters
 
 | Field | Description |
@@ -66,11 +68,14 @@ Copy `custom_components/pacific_power` to your HA `custom_components` folder and
 
 ### Options
 
-After setup, **Configure** on the integration card exposes one option:
+After setup, **Configure** on the integration card exposes two options:
 
 | Option | Description |
 |--------|-------------|
-| **Cost per kWh** | Your marginal electricity rate (currency per kWh). When non-zero, each refresh also inserts a `pacific_power:..._energy_cost` statistic (kWh × rate, cumulative) that the Energy Dashboard can use for grid consumption costs. Set to 0 (the default) to disable. |
+| **Cost per kWh** | Your marginal electricity rate (currency per kWh). When non-zero, each refresh also inserts a `pacific_power:..._energy_cost` statistic (kWh × rate, cumulative) that the Energy Dashboard can use for grid consumption costs. Set to 0 (the default) to disable. With a price entity set, this is the fallback rate. |
+| **Price entity** | Optional. An entity holding your price per kWh: an `input_number`, a template sensor, or another integration's price sensor. Use it when your price changes with the season, a usage tier, or fee adjustments. |
+
+With a price entity, each hour (or day, for meters without hourly data) is costed at the price the entity had when that hour started, read from the recorder's history. Usage arrives a day or two late, so this matters. When there's no usable recorded price for a time (the entity was unavailable, or the recorder has already purged that far back), the integration keeps the cost it stored earlier for that hour, then falls back to **Cost per kWh**, then to the entity's current value. The entity must be recorded, which is the default.
 
 The portal does expose a per-day dollar figure, but it is rounded to whole dollars and is itself an estimate derived from the previous month's bill, so a configured marginal rate produces better data at hourly granularity.
 
@@ -161,7 +166,7 @@ automation:
 - **MFA must be disabled** — the integration authenticates programmatically and cannot handle multi-factor challenges
 - **Data is not real-time** — usage data from the utility is typically delayed 24–48 hours
 - **Reverse-engineered API** — this integration uses the same encrypted protocol as PacifiCorp's web portal; if PacifiCorp changes their portal, the integration may break until updated
-- **One account per entry** — each config entry tracks a single account/meter; add multiple entries for multiple accounts
+- **One service per entry** — each config entry tracks a single service (meter); add one entry per account or service
 - **No cost data** — the API provides kWh consumption only, not dollar amounts; use HA's energy cost tracking features to estimate costs based on your rate
 
 ## Troubleshooting

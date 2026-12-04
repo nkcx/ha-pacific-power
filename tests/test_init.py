@@ -95,3 +95,52 @@ class TestOptionsUpdateListener:
         mock_hass.config_entries.async_reload.assert_awaited_once_with(
             mock_entry.entry_id
         )
+
+
+class TestMigrateEntry:
+    @pytest.mark.asyncio
+    async def test_v1_1_gets_service_unique_id_and_keeps_stat_key(
+        self, mock_hass, mock_entry
+    ):
+        from custom_components.pacific_power import async_migrate_entry
+
+        mock_entry.version = 1
+        mock_entry.minor_version = 1
+        assert await async_migrate_entry(mock_hass, mock_entry) is True
+
+        kwargs = mock_hass.config_entries.async_update_entry.call_args.kwargs
+        assert kwargs["unique_id"] == "12345_001_01"
+        assert kwargs["data"]["stat_key"] == "12345_001"
+        assert kwargs["data"]["customer_idn"] == "12345"
+        assert kwargs["minor_version"] == 2
+
+    @pytest.mark.asyncio
+    async def test_missing_agreement_keeps_plain_unique_id(
+        self, mock_hass, mock_entry
+    ):
+        from custom_components.pacific_power import async_migrate_entry
+
+        mock_entry.version = 1
+        mock_entry.minor_version = 1
+        mock_entry.data = {**mock_entry.data, "agreement_sequence": ""}
+        assert await async_migrate_entry(mock_hass, mock_entry) is True
+
+        kwargs = mock_hass.config_entries.async_update_entry.call_args.kwargs
+        assert kwargs["unique_id"] == "12345_001"
+
+    @pytest.mark.asyncio
+    async def test_current_entry_untouched(self, mock_hass, mock_entry):
+        from custom_components.pacific_power import async_migrate_entry
+
+        mock_entry.version = 1
+        mock_entry.minor_version = 2
+        assert await async_migrate_entry(mock_hass, mock_entry) is True
+        mock_hass.config_entries.async_update_entry.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_future_major_version_refused(self, mock_hass, mock_entry):
+        from custom_components.pacific_power import async_migrate_entry
+
+        mock_entry.version = 2
+        mock_entry.minor_version = 1
+        assert await async_migrate_entry(mock_hass, mock_entry) is False

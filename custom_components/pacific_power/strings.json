@@ -1,7 +1,7 @@
 {
   "config": {
     "abort": {
-      "already_configured": "This account is already configured.",
+      "already_configured": "This service is already configured.",
       "reauth_successful": "Re-authentication was successful."
     },
     "error": {
@@ -27,7 +27,10 @@
       "select_account": {
         "title": "Select Account",
         "data": {
-          "account": "Account"
+          "account": "Account and service"
+        },
+        "data_description": {
+          "account": "An account with more than one service (for example a house and a shop on one bill) lists each service separately. Add each one you want to track."
         }
       },
       "reconfigure": {
@@ -55,10 +58,12 @@
       "init": {
         "title": "Options",
         "data": {
-          "cost_per_kwh": "Cost per kWh"
+          "cost_per_kwh": "Cost per kWh",
+          "cost_entity": "Price entity"
         },
         "data_description": {
-          "cost_per_kwh": "Your marginal electricity rate (currency per kWh), used to generate a cost statistic for the Energy dashboard. Set to 0 to disable cost tracking."
+          "cost_per_kwh": "Your marginal electricity rate (currency per kWh), used to generate a cost statistic for the Energy dashboard. With a price entity set, this is the fallback rate for times the entity has no recorded price. Set to 0 to disable it.",
+          "cost_entity": "Optional. An entity holding your price per kWh (an input_number, a template sensor or a price sensor). Each hour is costed at the price it had then, from the recorder's history. Leave empty to use the fixed rate only."
         }
       }
     }
