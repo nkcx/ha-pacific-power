@@ -201,7 +201,8 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
 
         Match on the agreement too, since one account can have several
         services. If the agreement is gone but the account has exactly one
-        service left, use that one (the utility may have renumbered it).
+        service left and no other entry tracks it, use that one (the
+        utility may have renumbered it).
         With several left and none matching, guessing could mix one
         service's usage into another's history, so fail instead.
         """
@@ -219,7 +220,11 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             ),
             None,
         )
-        if match is None and len(same_account) == 1:
+        if (
+            match is None
+            and len(same_account) == 1
+            and not self._service_claimed(same_account[0])
+        ):
             match = same_account[0]
             _LOGGER.warning(
                 "Service %s not found; using the account's only service, %s",
@@ -237,6 +242,17 @@ class PacificPowerCoordinator(DataUpdateCoordinator[PacificPowerData]):
             )
         self._account.site_idn = match.site_idn
         self._account.service_sequence = match.service_sequence
+
+    def _service_claimed(self, account: AccountInfo) -> bool:
+        """Whether another config entry already tracks this service."""
+        return any(
+            e.entry_id != self._entry.entry_id
+            and e.data.get(CONF_CUSTOMER_IDN) == account.customer_idn
+            and e.data.get(CONF_ACCOUNT_SEQUENCE) == account.account_sequence
+            and str(e.data.get(CONF_AGREEMENT_SEQUENCE, ""))
+            == account.agreement_sequence
+            for e in self.hass.config_entries.async_entries(DOMAIN)
+        )
 
     async def _fetch_hourly(self, api: PacificPowerApi) -> datetime | None:
         """Fetch hour-by-hour data for AMI meters."""

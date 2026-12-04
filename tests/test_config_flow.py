@@ -740,6 +740,29 @@ class TestMultipleServices:
         assert data[CONF_STAT_KEY] == "12345_001_1"
 
 
+class TestUnmigratedDuplicate:
+    @pytest.mark.asyncio
+    async def test_old_entry_for_same_service_aborts(
+        self, mock_hass: MagicMock
+    ) -> None:
+        """A disabled pre-1.5.0 entry still has the old unique ID."""
+        flow = _make_flow(mock_hass)
+        flow._accounts = _two_services()
+        flow._async_current_entries.return_value = [
+            _existing_entry(
+                {
+                    CONF_CUSTOMER_IDN: "12345",
+                    CONF_ACCOUNT_SEQUENCE: "001",
+                    CONF_AGREEMENT_SEQUENCE: "1",
+                }
+            )
+        ]
+        await flow.async_step_select_account({"account": "0"})
+
+        flow.async_abort.assert_called_once_with(reason="already_configured")
+        flow.async_create_entry.assert_not_called()
+
+
 class TestOptionsPriceEntity:
     def _flow(self, mock_entry: MagicMock) -> PacificPowerOptionsFlow:
         flow = PacificPowerOptionsFlow()

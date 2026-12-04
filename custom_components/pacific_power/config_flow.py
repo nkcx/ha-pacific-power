@@ -182,6 +182,17 @@ class PacificPowerConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         )
         self._abort_if_unique_id_configured()
+        # Entries from before 1.5.0 that haven't been migrated yet (for
+        # example, disabled ones) still have the old unique ID, so also
+        # compare what they track.
+        for entry in self._async_current_entries(include_ignore=False):
+            if (
+                entry.data.get(CONF_CUSTOMER_IDN) == account.customer_idn
+                and entry.data.get(CONF_ACCOUNT_SEQUENCE) == account.account_sequence
+                and str(entry.data.get(CONF_AGREEMENT_SEQUENCE, ""))
+                == account.agreement_sequence
+            ):
+                return self.async_abort(reason="already_configured")
         utility_name = UTILITY_DOMAINS[self._utility]["name"]
         service = _service_label(account, self._accounts)
         place = f"{account.address}, {service}" if service else account.address

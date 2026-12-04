@@ -794,10 +794,27 @@ class TestMatchAccount:
         assert coord._account.site_idn == 200
 
     def test_only_service_used_when_renumbered(self, mock_hass, mock_entry):
+        mock_hass.config_entries.async_entries.return_value = [mock_entry]
         coord = _make_coordinator(mock_hass, mock_entry)
         coord._match_account([_service("07", 700)])
         assert coord._account.site_idn == 700
         assert coord._account.agreement_sequence == "07"
+
+    def test_no_fallback_onto_service_another_entry_tracks(
+        self, mock_hass, mock_entry
+    ):
+        """If our service closed, never take over the one left."""
+        other = MagicMock()
+        other.entry_id = "other"
+        other.data = {
+            "customer_idn": "12345",
+            "account_sequence": "001",
+            "agreement_sequence": "07",
+        }
+        mock_hass.config_entries.async_entries.return_value = [mock_entry, other]
+        coord = _make_coordinator(mock_hass, mock_entry)
+        with pytest.raises(PacificPowerApiError):
+            coord._match_account([_service("07", 700)])
 
     def test_ambiguous_without_match_fails(self, mock_hass, mock_entry):
         coord = _make_coordinator(mock_hass, mock_entry)
